@@ -102,6 +102,7 @@ So the add-on counts the distinct videos the tab opens, both `/watch?v=` videos 
 - **It goes where you went.** The old page keeps working until the fresh one arrives, so you can still click or scroll there just as the reload starts. A press on a link, a scroll, swipe or Up/Down key on a Shorts page, or Shift+N / Shift+P stops the reload (`window.stop()`). YouTube then opens the video you chose, and the reload follows once that video has loaded. If the address changes anyway before the old page goes, the reload goes to the new address. Either way the fresh page plays the video you clicked or scrolled to, and `t=` only ever comes from that video. Before 0.1.5 the pending reload loaded the video you had just left.
 - **It keeps your place.** On `/watch` pages it adds `&t=<seconds>s` when the video is at least 1 s in, and keeps the other URL parameters, such as a playlist. It ignores the time while an ad is playing.
 - **It keeps your speed and quality.** A fresh page would start at normal speed, and not always at the quality you picked. So just before the reload it saves the player's playback speed and the quality you chose in the player's menu. Once the new page's player has the same video loaded, with no ad showing, it sets both again, once. This works on `/watch` pages and on Shorts. A quality left on Auto stays on Auto. The saved values live in that tab's `sessionStorage` and are deleted as soon as the new page reads them, so a reload you do yourself is not affected. The add-on changes these settings at no other time.
+- **It tells you when Firefox blocks autoplay.** Firefox's default setting ("Block Audio") only lets a page start video with sound once you have activated it, and every fresh document starts with none. So after the reload the video waits for you to press play — on every reload method tried, and with or without the add-on; it is not the window's focus. The add-on never mutes the video or forces it to start. When its own reload lands on a page Firefox has blocked, a small note appears on it with the steps to allow autoplay for youtube.com: address-bar permissions icon → Autoplay → Allow Audio and Video, or Settings → Privacy & Security → Permissions → Autoplay. The note has **Dismiss** and **Don't show again** (stored), and goes away once the video plays. It only ever appears after the add-on's own reload, never on a page you reload yourself.
 - **It waits when the time is not right.** That means while you are typing in a box (search, comments) or the tab is hidden, and while the page is in fullscreen, up to 1.5 × the setting. Each time, it tries again at the next new video.
 - After the reload the count starts again.
 
@@ -109,13 +110,13 @@ So the add-on counts the distinct videos the tab opens, both `/watch?v=` videos 
 
 **Start fresh session now.** A button in the popup reloads the YouTube tab you are on at once, without waiting for the count. It reloads the same way as the automatic reload, keeping your place with `t=` on `/watch` pages and your speed and quality, and the count starts again. It works with the automatic reload turned off too. When the active tab is not a YouTube tab, as in `about:addons`, the button is greyed out with a short note.
 
-The logic is in `src/refresh-core.js`. The content script is `src/refresh.js`, which runs in the add-on's isolated world, separate from the Shorts fix. The settings page is `src/popup.html` and `src/popup.js`. Keeping speed and quality is `src/playback-core.js` (the logic) and `src/playback.js`, which runs in the page's own world because only that world can use YouTube's player; `src/refresh.js` tells it to save the settings, with a `yt-shorts-fix-save-playback` event on the page, just before it reloads. The userscript does not include the lag fix.
+The logic is in `src/refresh-core.js`. The content script is `src/refresh.js`, which runs in the add-on's isolated world, separate from the Shorts fix. The settings page is `src/popup.html` and `src/popup.js`. Keeping speed and quality is `src/playback-core.js` (the logic) and `src/playback.js`, which runs in the page's own world because only that world can use YouTube's player; `src/refresh.js` tells it to save the settings, with a `yt-shorts-fix-save-playback` event on the page, just before it reloads. Detecting the autoplay block and its note is `src/autoplay-core.js` (the logic) and `src/autoplay.js` (the note); `src/refresh.js` leaves a marker in `sessionStorage` just before it reloads, and only the page load that follows one of its own reloads watches for the block. The userscript does not include the lag fix.
 
 ### Privacy and permissions
 
 - No network requests, analytics or data collection.
 - The only messages are inside the add-on: when the popup opens it asks the active tab whether the add-on's YouTube script runs there, and the "Start fresh session now" button tells that script to reload.
-- The add-on's only permission is `storage`, used to keep the lag fix setting on your computer (`storage.local`). Across its own reload it also keeps the playback speed and quality in the YouTube tab's `sessionStorage` for a moment (see above). Its only site access is `https://www.youtube.com/*` and `https://m.youtube.com/*`, where its scripts run.
+- The add-on's only permission is `storage`, used to keep the lag fix setting and the autoplay note's "Don't show again" choice on your computer (`storage.local`). Across its own reload it also keeps the playback speed and quality in the YouTube tab's `sessionStorage` for a moment (see above). Its only site access is `https://www.youtube.com/*` and `https://m.youtube.com/*`, where its scripts run.
 - The manifest declares `data_collection_permissions: none` for Firefox.
 
 ## Build
@@ -125,7 +126,7 @@ You need Node 18 or newer.
 ```sh
 npm install
 npm run build
-npm test        # unit tests for the lag fix logic, its popup, its reload, and keeping speed and quality
+npm test        # unit tests for the lag fix logic, its popup, its reload, keeping speed and quality, and the autoplay note
 ```
 
 This writes:
@@ -208,7 +209,8 @@ Google Chrome itself has not been tested. It uses the same engine and the same m
 - Before that click it sets the player to 1.5× and 480p. After the reload both must be set again. It then does the same on a Short at 2× with quality on Auto: 2× must come back and quality must stay on Auto.
 - `npm run test:refresh:button` runs only the button checks (`--only button`), in about a minute.
 - Last, it sets the slider to 10 again and follows related `/watch` videos. As soon as the add-on logs that it is reloading, the test clicks another related video with a real mouse click, while the old page is still there. The fresh page must load the clicked video, with its player on it and no `t=` from the video before. With 0.1.4 it loaded the video before. `npm run test:refresh:click` runs only this check (`--only click`), in about a minute.
-- The test copy of the add-on also mutes every tab and every video, so no sound plays.
+- It then checks the autoplay note. After a fresh-session reload the video is blocked from playing with sound (Firefox's default policy, as in real use), so the note must appear with the steps to allow autoplay; **Dismiss** must remove it; **Don't show again** must remove it, store the choice, and keep the next fresh session silent.
+- The test keeps itself silent with `media.volume_scale=0.0` on its profile and by muting every tab through the tabs API. It does not mute the page's `<video>` elements, and it forces `userActivation: false` on its own page evaluations: puppeteer's BiDi otherwise passes `userActivation: true` on every call, which hides the autoplay block. A fresh page then sees Firefox's default policy exactly as a real user does.
 - Firefox starts with `MOZ_REMOTE_ALLOW_SYSTEM_ACCESS=1` so the test can use the settings page, which a test-only background script opens in a tab.
 
 ### Automated test (Firefox)
@@ -286,7 +288,7 @@ On the first Short, before pressing Back, the test calls YouTube's own `ytd-shor
   - The watchdog's correction count rises with each ignored press, and the player is usually buffering. The likely cause is that YouTube's move stalls before it moves the player, and the watchdog then scrolls back to the player's slot. Not yet fixed.
 - **Forced race in tests:** the bug depends on timing, so the `entry` scenario and `SHORTS_STRESS=1` force it with synthetic scroll events, which real use does not fire. A passing plain `channel` run proves little on its own.
 - **Entry guard window:** the guard is on for at most 10 s after opening a Short, and off from your first input. A wrong load from a scroll event outside that window is not prevented.
-- **Lag fix playback after the reload:** in the automated test, Firefox's window does not have the OS focus. There YouTube does not start playback on any fresh page load, with or without the add-on, so the test could not check that the video plays on after the reload. In a normal window YouTube may start it, or it may wait at the right video and time for you to press play.
+- **Lag fix playback after the reload:** Firefox's default autoplay policy ("Block Audio") lets a document start video with sound only once the user has activated it, and every fresh document starts with none. So after the lag fix's reload the video stays paused at the right video and time until you press play — on every reload method tried, and with or without the add-on. (An earlier version of this note blamed the automated test window's lack of OS focus; the cause is the autoplay policy, which the test now reproduces by forcing `userActivation: false` on its own evaluations.) The add-on never mutes or force-starts the video; since 0.1.6 it shows a note on the page with the steps to allow autoplay for youtube.com (see [Lag fix](#lag-fix-reload-every-n-videos)). Until that setting is changed, you press play once per fresh session.
 - **Lag fix memory:** the 40-video default comes from the 24-hour measurement above. The add-on does not measure memory itself.
 - **YouTube updates:** YouTube changes its front end often. If it renames the flag, the selectors or the slot layout, the script stops acting rather than breaking anything. The automated test will show that as the bug coming back.
 
@@ -296,12 +298,15 @@ On the first Short, before pressing Back, the test calls YouTube's own `ytd-shor
 src/shorts-fix.js          all of the Shorts fix logic
 src/refresh-core.js        lag fix logic (counting, when to reload, the reload URL, settings)
 src/refresh.js             lag fix content script
+src/autoplay-core.js       autoplay-block detection logic (the marker, the watch, the probe, the note)
+src/autoplay.js            the autoplay note content script
 src/popup.html, popup.js   lag fix settings and "Start fresh session now" (toolbar popup and options page)
 extension/manifest.json    Manifest V3 (Firefox 140+, Chromium 111+)
 scripts/build.mjs          builds dist/extension, dist/shorts-fix.user.js and two test-only builds
 test/refresh-core.test.mjs lag fix unit tests (npm test)
 test/popup.test.mjs        popup wording and "Start fresh session now" tests (npm test)
 test/refresh-reload.test.mjs the reload lands on the video you clicked or scrolled to last (npm test)
+test/autoplay-core.test.mjs the autoplay note: shows when blocked, hidden when allowed, hidden after dismiss (npm test)
 test/refresh-e2e.mjs       lag fix test in a real Firefox (npm run test:refresh)
 test/repro.mjs             visible-browser Firefox reproduction test
 test/proof.mjs             runs every test mode and checks each gives the expected result

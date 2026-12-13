@@ -65,7 +65,7 @@ const loadPage = (href, threshold = 10) => {
   };
   ctx.globalThis = ctx;
   vm.createContext(ctx);
-  for (const f of ['refresh-core.js', 'playback-core.js', 'refresh.js']) vm.runInContext(read(f), ctx);
+  for (const f of ['refresh-core.js', 'playback-core.js', 'autoplay-core.js', 'refresh.js']) vm.runInContext(read(f), ctx);
 
   const fire = (type) => { for (const fn of docListeners[type] || []) fn({ type }); };
   // Moves the clock on, running each timer when its time comes.
@@ -233,6 +233,27 @@ test('no reload under way: input changes nothing', async () => {
   p.input('keydown', { key: 'N', shiftKey: true });
   assert.equal(p.stops(), 0);
   assert.deepEqual(p.location.replaced, []);
+});
+
+test('a reload the add-on made leaves a marker for the new page\'s autoplay watcher', async () => {
+  const p = loadPage('https://www.youtube.com/');
+  await flush();
+  for (let i = 1; i <= 10; i++) { p.navigate(W(`v${i}`)); p.advance(3000); }
+  p.navigate(W('v11'));
+  p.page.flexy = 'v11';
+  p.advance(1000);
+  assert.deepEqual(p.location.replaced, [W('v11')]);
+  const marker = JSON.parse(p.store.get('ytShortsFixFreshReload'));
+  assert.equal(marker.video, 'v11', 'the marker names the video the reload goes to');
+  assert.equal(marker.at, 31000, 'and the time of the reload');
+  // A reload stopped by the user moving on: the marker follows the video.
+  p.startNav();
+  p.setUrl(W('v12'));
+  p.finishNav();
+  p.page.flexy = 'v12';
+  p.advance(1000);
+  assert.deepEqual(p.location.replaced.at(-1), W('v12'));
+  assert.equal(JSON.parse(p.store.get('ytShortsFixFreshReload')).video, 'v12');
 });
 
 test('a reload stopped by a click to a page that is not a video: it happens at the next video', async () => {
