@@ -37,13 +37,22 @@
 //    click (a real mouse click) another related video, while the old page is
 //    still there. The fresh page must load the clicked video and its player,
 //    with no t= from the video before. (0.1.4 loaded the video before.)
+// 6. The autoplay note: after a fresh-session reload the video is blocked
+//    from playing with sound (Firefox's default policy, no user activation on
+//    a new document), so the add-on's note with the steps to allow autoplay
+//    must appear; Dismiss must remove it; "Don't show again" must remove it,
+//    store the choice, and keep the next fresh session silent.
 // --only button runs the popup checks and section 4 alone (about a minute).
 // --only click runs the popup checks and section 5 alone (about a minute).
-// The test copy of the add-on also mutes every tab and every video, on top of
-// media.volume_scale=0.0, so no sound plays.
+// Silence: the profile carries media.volume_scale=0.0 and the test-only
+// background script mutes every tab through the tabs API. The test does not
+// mute the page's <video> elements - that would enable the muted-autoplay
+// rules - and it forces userActivation:false on its own page evaluations:
+// puppeteer's BiDi passes userActivation:true on every call, which hides the
+// autoplay block a real user hits after the add-on's reload. A fresh page
+// then sees Firefox's default "Block Audio" policy exactly as in real use.
 // Playback after a reload is checked only when a page the test loads itself
-// starts playing: in a window without the OS focus YouTube does not start
-// playback on fresh page loads at all, with or without the add-on.
+// starts playing; otherwise the autoplay note check stands in for it.
 // Exit code 0 = all checks passed, 1 = a check failed, 2 = harness error.
 import fs from 'node:fs';
 import os from 'node:os';
@@ -130,6 +139,34 @@ const PLAYBACK = () => {
   return r;
 };
 
+// The add-on's autoplay note on the page, and the page's own video state, as
+// the note's watcher sees them (the same video selectors as src/autoplay.js).
+const AUTOPLAY = () => {
+  const shorts = location.pathname.startsWith('/shorts/');
+  const v = (shorts ? document.querySelector('#shorts-player video') : document.querySelector('#movie_player video'))
+    || document.querySelector('video.html5-main-video');
+  const el = document.getElementById('yt-shorts-fix-autoplay');
+  return {
+    prompt: el ? el.textContent || '' : null,
+    playing: v ? !v.paused : null,
+    ad: !!document.querySelector('#movie_player.ad-showing'),
+  };
+};
+// Waits for the add-on's probe to finish: the note appears (autoplay was
+// blocked), the video starts playing (autoplay works), or nothing does
+// (the watch gave up, or the page has no video).
+async function autoplayOutcome(page, timeoutMs = 25000) {
+  let a = null;
+  for (let i = 0; i * 500 < timeoutMs; i++) {
+    a = await page.evaluate(AUTOPLAY).catch(() => null);
+    if (a && a.prompt) return { ...a, outcome: 'note' };
+    if (a && a.playing && !a.ad) return { ...a, outcome: 'playing' };
+    await sleep(500);
+  }
+  return { ...(a || {}), outcome: 'none' };
+}
+const noteText = (a) => (a.prompt || '').replace(/\s+/g, ' ').slice(0, 140);
+
 async function setPopup(popup, change) {
   await popup.evaluate((c) => {
     if ('enabled' in c) {
@@ -165,6 +202,29 @@ async function settle(page, ms = 3000) {
   return page.evaluate(STATE);
 }
 
+// Reloads the popup page, checks its button, clicks "Start fresh session
+// now", and returns the YouTube tab's state once its fresh page has loaded
+// (or null). keepOpen: stop the popup page closing itself after the click,
+// so the test can click it again.
+async function clickFreshSession(popup, yt, before, { keepOpen = false } = {}) {
+  await popup.evaluate(() => location.reload()).catch(() => {}); // BiDi's own reload waits for a load event a background tab may not report
+  await sleep(1500);
+  const btn = await popup.evaluate(() => ({
+    disabled: document.getElementById('refresh-now').disabled,
+    noteHidden: document.getElementById('refresh-note').hidden,
+  }));
+  expect(!btn.disabled && btn.noteHidden, 'button enabled while the YouTube tab is active', JSON.stringify(btn));
+  if (keepOpen) await popup.evaluate(() => { window.close = () => {}; });
+  const clickedAt = Date.now();
+  await popup.evaluate(() => document.getElementById('refresh-now').click()).catch(() => {}); // the popup closes itself
+  for (let i = 0; i < 20; i++) {
+    await sleep(250);
+    const st = await yt.evaluate(STATE).catch(() => null);
+    if (st && st.timeOrigin !== before.timeOrigin) return { ...st, ms: Date.now() - clickedAt };
+  }
+  return null;
+}
+
 let browser;
 let ff;
 let exitCode = 2;
@@ -183,24 +243,31 @@ try {
     browser = await puppeteer.connect({ browserWSEndpoint: `ws://127.0.0.1:${PORT}/session`, protocol: 'webDriverBiDi', defaultViewport: null }).catch(() => null);
   }
   if (!browser) throw new Error('could not connect to Firefox over BiDi');
+  // Test-only: puppeteer's BiDi page.evaluate passes userActivation:true on
+  // every call, which lets Firefox run each evaluation as if the user had
+  // just clicked - hiding the autoplay block a fresh page hits in real use.
+  // Force userActivation:false on every script evaluation (patching
+  // BidiConnection.send) so the test sees what a real user sees.
+  const conn = browser.connection;
+  const send = conn.send.bind(conn);
+  conn.send = (method, params, timeout) =>
+    send(method, params && params.userActivation !== undefined ? { ...params, userActivation: false } : params, timeout);
   say('firefox', await browser.version());
   const ext = path.join(runDir, 'extension');
   fs.cpSync(src, ext, { recursive: true });
   fs.writeFileSync(path.join(ext, 'test-open-popup.js'), [
     "browser.tabs.create({ url: 'popup.html' });",
-    '// test-only: mute every tab',
+    '// test-only: mute every tab through the tabs API (the page\'s own',
+    '// <video> elements stay unmuted: muting them would enable the',
+    '// muted-autoplay rules and hide the block under test)',
     'const muteTab = (t) => { if (t && !t.mutedInfo?.muted) browser.tabs.update(t.id, { muted: true }).catch(() => {}); };',
     'browser.tabs.query({}).then((ts) => ts.forEach(muteTab));',
     'browser.tabs.onCreated.addListener(muteTab);',
     'browser.tabs.onUpdated.addListener((id, change, t) => muteTab(t));',
   ].join('\n') + '\n');
-  // test-only: keep every video and audio element muted
-  fs.writeFileSync(path.join(ext, 'test-mute-media.js'),
-    "setInterval(() => document.querySelectorAll('video,audio').forEach((v) => { if (!v.muted) v.muted = true; }), 200);\n");
   fs.writeFileSync(path.join(ext, 'manifest.json'), JSON.stringify({
     ...manifest,
     background: { scripts: ['test-open-popup.js'] },
-    content_scripts: [...manifest.content_scripts, { matches: manifest.content_scripts[0].matches, js: ['test-mute-media.js'], run_at: 'document_start', world: 'MAIN' }],
   }, null, 2));
   const yt = (await browser.pages())[0];
   say('installed temporary add-on', await browser.installExtension(toFf(ext)), manifest.version);
@@ -243,9 +310,9 @@ try {
     await yt.goto(`https://www.youtube.com${first}`, { waitUntil: 'load', timeout: 90000 });
     s = await settle(yt, 4000);
     await mark(yt, 'session1');
-    // Baseline: whether a page the test loads itself starts playing. In an
-    // automated window that does not have the OS focus, YouTube does not start
-    // playback on a fresh page load at all, add-on or not.
+    // Baseline: whether a page the test loads itself starts playing. On a
+    // fresh profile under Firefox's default autoplay policy, a directly
+    // loaded page does not start playback with sound at all, add-on or not.
     const baseShort = (await yt.evaluate(STATE)).playing;
     say('baseline: a directly loaded Short plays:', baseShort);
     const origin1 = s.timeOrigin;
@@ -285,7 +352,29 @@ try {
       await sleep(2000);
       const p = await yt.evaluate(STATE);
       if (baseShort) expect(p.playing === true, 'Short plays after the reload', `playing=${p.playing}`);
-      else say(`NOTE playback after the reload not checked: fresh loads do not autoplay in this window (playing=${p.playing})`);
+      else say(`NOTE playback after the reload not checked: fresh loads do not autoplay (Firefox's default autoplay policy blocks the audible play() on a document with no user activation), playing=${p.playing}`);
+      // The add-on's own reload: the new page watches for the autoplay block.
+      // Blocked (the normal case here): the note with the steps must appear,
+      // and Dismiss must take it away. If this window ever allows autoplay,
+      // the note must stay away instead.
+      const ao = await autoplayOutcome(yt);
+      if (ao.outcome === 'playing') {
+        say('NOTE autoplay works in this window; the autoplay note is not expected here');
+      } else if (ao.outcome !== 'note') {
+        expect(false, 'autoplay note shown after the fresh-session reload', `outcome=${ao.outcome} ${noteText(ao)}`);
+      } else {
+        expect(/permissions icon/i.test(ao.prompt) && /Privacy & Security/i.test(ao.prompt),
+          'autoplay note names the steps to allow autoplay', noteText(ao));
+        if (OUT) await yt.screenshot({ path: path.join(OUT, 'autoplay-note-shorts.png') }).catch(() => {});
+        const h = await yt.$('#yt-shorts-fix-autoplay-dismiss').catch(() => null);
+        expect(!!h, 'the note has a Dismiss button');
+        if (h) {
+          await h.click().catch(() => {});
+          await sleep(500);
+          const after = await yt.evaluate(AUTOPLAY).catch(() => null);
+          expect(after && !after.prompt, 'Dismiss removes the note');
+        }
+      }
     }
     if (OUT) await yt.screenshot({ path: path.join(OUT, 'shorts-after-reload.png') }).catch(() => {});
 
@@ -369,7 +458,7 @@ try {
         const later = await yt.evaluate(STATE);
         const detail = `playing=${later.playing} time ${after.exactTime?.toFixed(1)} -> ${later.exactTime?.toFixed(1)} ad=${later.ad}`;
         if (baseWatch) expect(later.playing === true && later.exactTime > after.exactTime, '/watch: plays on after the reload', detail);
-        else say(`NOTE /watch playback after the reload not checked: fresh loads do not autoplay in this window (${detail})`);
+        else say(`NOTE /watch playback after the reload not checked: fresh loads do not autoplay (Firefox's default autoplay policy blocks the audible play()), ${detail}`);
       } else {
         say(`NOTE /watch timestamp not checked: could not seek before the reload (${seekedTo}; an ad may have been playing)`);
       }
@@ -396,28 +485,6 @@ try {
     const pb4 = await yt.evaluate(PLAYBACK);
     say('playback before the reload', JSON.stringify(pb4));
     const before4 = await yt.evaluate(STATE);
-    // Reload the popup page, check its button, click it, and return the YouTube
-    // tab's state once its fresh page has loaded (or null).
-    // keepOpen: stop the popup page closing itself after the click, so the test
-    // can click it again.
-    const clickFreshSession = async (before, { keepOpen = false } = {}) => {
-      await popup.evaluate(() => location.reload()).catch(() => {}); // BiDi's own reload waits for a load event a background tab may not report
-      await sleep(1500);
-      const btn = await popup.evaluate(() => ({
-        disabled: document.getElementById('refresh-now').disabled,
-        noteHidden: document.getElementById('refresh-note').hidden,
-      }));
-      expect(!btn.disabled && btn.noteHidden, 'button enabled while the YouTube tab is active', JSON.stringify(btn));
-      if (keepOpen) await popup.evaluate(() => { window.close = () => {}; });
-      const clickedAt = Date.now();
-      await popup.evaluate(() => document.getElementById('refresh-now').click()).catch(() => {}); // the popup closes itself
-      for (let i = 0; i < 20; i++) {
-        await sleep(250);
-        const st = await yt.evaluate(STATE).catch(() => null);
-        if (st && st.timeOrigin !== before.timeOrigin) return { ...st, ms: Date.now() - clickedAt };
-      }
-      return null;
-    };
     // The new page's playback, once the add-on has set it again (or after 30 s,
     // plus the length of any ad).
     const playbackAfter = async (done) => {
@@ -431,7 +498,7 @@ try {
       await sleep(2000); // and it stays so
       return yt.evaluate(PLAYBACK).catch(() => pb);
     };
-    const fresh = await clickFreshSession(before4, { keepOpen: true });
+    const fresh = await clickFreshSession(popup, yt, before4, { keepOpen: true });
     expect(!!fresh && fresh.marker === null && fresh.urlId === before4.urlId,
       'button: fresh page load at once, on the same video', JSON.stringify(fresh));
     if (fresh && seekTo !== null && before4.time >= 10) {
@@ -463,7 +530,7 @@ try {
     await sleep(1000);
     const pbS = await yt.evaluate(PLAYBACK);
     say('Short playback before the reload', JSON.stringify(pbS));
-    const freshS = await clickFreshSession(await yt.evaluate(STATE), { keepOpen: !ONLY }); // section 5 still needs the popup
+    const freshS = await clickFreshSession(popup, yt, await yt.evaluate(STATE), { keepOpen: !ONLY }); // section 5 still needs the popup
     expect(!!freshS && freshS.marker === null && `/shorts/${freshS.urlId}` === short4.split(/[?#]/)[0],
       'button on a Short: fresh page load on the same Short', JSON.stringify(freshS));
     if (freshS && pbS.rate === 2 && pbS.preferred === 'auto') {
@@ -543,6 +610,51 @@ try {
     } else expect(false, 'click as the reload starts: the reload started, and a related video was clicked', `seen=${seen5.size}`);
     yt.off('console', onConsole);
     if (OUT) await yt.screenshot({ path: path.join(OUT, 'after-click-during-reload.png') }).catch(() => {});
+  }
+
+  // ---- 6. The autoplay note's lifecycle ------------------------------------
+  // A fresh page the add-on itself loaded is blocked from autoplaying with
+  // sound (Firefox's default policy), so the note shows; "Don't show again"
+  // stores the choice and the next fresh page stays silent. Skipped under
+  // --only button/click, which exercise the popup and the reload alone.
+  if (!ONLY) {
+    await yt.bringToFront();
+    await yt.goto('https://www.youtube.com/watch?v=aqz-KE-bpKQ', { waitUntil: 'load', timeout: 90000 });
+    s = await settle(yt, 5000);
+    await mark(yt, 'session6');
+    const before6 = await yt.evaluate(STATE);
+    // Make sure the popup page is there (it closes itself after a click in
+    // some flows); clickFreshSession reloads it and checks its button.
+    await popup.evaluate(() => location.reload()).catch(() => {});
+    await sleep(1500);
+    const fresh6 = await clickFreshSession(popup, yt, before6, { keepOpen: true });
+    expect(!!fresh6 && fresh6.marker === null && fresh6.urlId === before6.urlId,
+      'note: fresh page load at once, on the same video', JSON.stringify(fresh6));
+    const ao6 = await autoplayOutcome(yt);
+    if (ao6.outcome === 'playing') {
+      say('NOTE autoplay works in this window; the autoplay note lifecycle is not checked here');
+    } else {
+      expect(ao6.outcome === 'note', 'note: shown after the fresh-session reload', `outcome=${ao6.outcome} ${noteText(ao6)}`);
+      if (ao6.outcome === 'note') {
+        if (OUT) await yt.screenshot({ path: path.join(OUT, 'autoplay-note.png') }).catch(() => {});
+        const never = await yt.$('#yt-shorts-fix-autoplay-never').catch(() => null);
+        expect(!!never, "note: has a Don't show again button");
+        if (never) {
+          await never.click().catch(() => {});
+          await sleep(500);
+          const after = await yt.evaluate(AUTOPLAY).catch(() => null);
+          expect(after && !after.prompt, "note: Don't show again removes it");
+          const stored = await popup.evaluate(() => browser.storage.local.get(null)).catch(() => ({}));
+          expect(stored.autoplayPromptNeverShow === true, "note: the choice is stored", JSON.stringify(stored));
+          // The next fresh session: still blocked, but the user said never.
+          const before6b = await yt.evaluate(STATE);
+          const fresh6b = await clickFreshSession(popup, yt, before6b, { keepOpen: true });
+          expect(!!fresh6b && fresh6b.urlId === before6b.urlId, 'note: second fresh session reloaded', JSON.stringify(fresh6b));
+          const ao6b = await autoplayOutcome(yt);
+          expect(ao6b.outcome !== 'note', 'note: silent after "Don\'t show again"', `outcome=${ao6b.outcome} ${noteText(ao6b)}`);
+        }
+      }
+    }
   }
 
   say(`RESULT refresh e2e: ${checks - failures}/${checks} checks passed`);

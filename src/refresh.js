@@ -6,7 +6,9 @@
 // state, ytd-watch-flexy's video-id attribute and the <video>'s current time.
 // The only thing it changes is the page address, when it reloads; just
 // before that it tells playback.js to save the playback speed and quality
-// for the new page (see playback-core.js). It listens for YouTube's
+// for the new page (see playback-core.js) and leaves a marker in
+// sessionStorage for the new page's autoplay watcher (see autoplay.js). It
+// listens for YouTube's
 // yt-navigate-start and yt-navigate-finish, so it never reloads during a
 // navigation, and, while its reload is under way, for clicks, scrolls and
 // keys: when the user moves on to another video then, it stops that reload
@@ -87,6 +89,14 @@
   const reload = (url) => {
     const playback = globalThis.YtPlaybackCore;
     if (playback) document.dispatchEvent(new CustomEvent(playback.SAVE_EVENT, { detail: core.videoIdFromUrl(url) || '' }));
+    // Leaves a marker for the new page's autoplay watcher (autoplay.js): a
+    // fresh document starts with no user activation, so Firefox's autoplay
+    // policy may block the video from playing with sound, and only the
+    // add-on's own reloads need the note that tells the user how to allow it.
+    const autoplay = globalThis.YtAutoplayCore;
+    if (autoplay) {
+      try { sessionStorage.setItem(autoplay.MARKER_KEY, JSON.stringify({ at: Date.now(), video: core.videoIdFromUrl(url) || null })); } catch (e) { /* no sessionStorage: the watcher just does not run */ }
+    }
     reloadingTo = url;
     owed = false;
     location.replace(url);

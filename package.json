@@ -1,9 +1,9 @@
 {
   "name": "yt-shorts-fix",
-  "version": "0.1.5",
+  "version": "0.1.6",
   "private": true,
   "license": "MIT",
-  "description": "Fixes YouTube Shorts showing the wrong video, and stops long YouTube sessions lagging by reloading the page every N videos to free memory.",
+  "description": "Fixes YouTube Shorts showing the wrong video, and stops long YouTube sessions lagging by reloading the page every N videos to free memory, and tells you how to let YouTube autoplay after such a reload.",
   "type": "module",
   "scripts": {
     "build": "node scripts/build.mjs",
