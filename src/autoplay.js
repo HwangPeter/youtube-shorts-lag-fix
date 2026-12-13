@@ -9,6 +9,9 @@
 // follows one of its own reloads only (refresh.js leaves a marker in
 // sessionStorage):
 // - watches the video: if it starts playing, there is nothing to say;
+// - skips the probe when the user has activated or touched the page: an
+//   activated page is not autoplay-blocked, and a video they paused must
+//   stay paused;
 // - if it stays paused for a while, probes it once with play() (unmuted):
 //   NotAllowedError means the autoplay policy blocked it;
 // - when blocked, shows a small note with the steps to allow autoplay for
@@ -44,6 +47,16 @@
   try {
     if (typeof navigator.getAutoplayPolicy === 'function') hint = navigator.getAutoplayPolicy('mediaelement');
   } catch (e) { /* no such API */ }
+
+  // Whether the user has activated the page since it loaded: input seen by
+  // the capture listeners below, or navigator.userActivation.hasBeenActive.
+  let sawInput = false;
+  for (const type of ['pointerdown', 'keydown', 'touchstart']) {
+    window.addEventListener(type, () => { sawInput = true; }, { capture: true, passive: true });
+  }
+  const activation = () => {
+    try { return navigator.userActivation?.hasBeenActive; } catch (e) { return false; }
+  };
 
   const IDS = { root: core.PROMPT_ID, dismiss: core.PROMPT_ID + '-dismiss', never: core.PROMPT_ID + '-never' };
   const CARD = 'position:fixed;right:16px;bottom:16px;z-index:2147483647;max-width:400px;' +
@@ -135,6 +148,14 @@
         return;
       }
       if (!probed && Date.now() - videoSeenAt >= core.WATCH_MS && !adShowing()) {
+        // The user has activated or touched the page: an activated page is
+        // not autoplay-blocked, and a video they paused must stay paused -
+        // probing would resume it.
+        if (core.userInteracted(activation(), sawInput)) {
+          finished = true;
+          console.info('[shorts-fix] the user has activated or touched the page; not probing a video they paused');
+          return;
+        }
         probed = true;
         probe(v).then((result) => {
           if (finished) return;

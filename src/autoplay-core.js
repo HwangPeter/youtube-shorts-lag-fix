@@ -20,6 +20,9 @@
 // marker in sessionStorage, like the playback settings):
 // - watches the new page's video: if it starts playing, nothing happened here
 //   and there is nothing to say;
+// - skips the probe when the user has activated or touched the page since the
+//   load: an activated page is not autoplay-blocked, and a video the user
+//   paused must stay paused;
 // - if it stays paused for WATCH_MS, probes it once with play() (never muted):
 //   NotAllowedError means the autoplay policy blocked it, any other outcome
 //   means no note;
@@ -73,8 +76,15 @@ var YtAutoplayCore = (() => {
     return error.name === 'NotAllowedError' ? 'blocked' : 'other';
   };
 
+  // Whether the user has activated the page since it loaded: an activated
+  // page is not autoplay-blocked, and a video the user paused must stay
+  // paused - the probe must not run then, or it would resume it.
+  // hasBeenActive: navigator.userActivation.hasBeenActive;
+  // sawInput: input (pointer/keyboard/touch) seen since the load.
+  const userInteracted = (hasBeenActive, sawInput) => hasBeenActive === true || sawInput === true;
+
   return {
     MARKER_KEY, MAX_AGE_MS, WATCH_MS, POLL_MS, GIVE_UP_MS, PROBE_TIMEOUT_MS, KEYS, PROMPT_ID,
-    parseMarker, isPlaying, probeResult,
+    parseMarker, isPlaying, probeResult, userInteracted,
   };
 })();

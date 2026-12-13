@@ -63,6 +63,14 @@ test('isPlaying', () => {
   assert.equal(core.isPlaying(null), false);
 });
 
+test('userInteracted: activation or input seen, and neither', () => {
+  assert.equal(core.userInteracted(true, false), true);
+  assert.equal(core.userInteracted(false, true), true);
+  assert.equal(core.userInteracted(true, true), true);
+  assert.equal(core.userInteracted(false, false), false);
+  assert.equal(core.userInteracted(undefined, false), false);
+});
+
 // ---- the content script on a fake page ------------------------------------
 
 const makeEl = (tag) => {
@@ -96,11 +104,12 @@ const makeVideo = (mode, { paused = true } = {}) => ({
   },
 });
 
-const loadPage = ({ href = W('v1'), marker, stored = {}, mode = 'blocked', paused = true } = {}) => {
+const loadPage = ({ href = W('v1'), marker, stored = {}, mode = 'blocked', paused = true, activated = false } = {}) => {
   let now = 1000;
   let timers = [];
   let nextId = 1;
   const intervals = [];
+  const winListeners = {};
   const video = makeVideo(mode, { paused });
   const body = makeEl('body');
   const document = {
@@ -120,7 +129,9 @@ const loadPage = ({ href = W('v1'), marker, stored = {}, mode = 'blocked', pause
     Date: { now: () => now },
     location: { href, pathname: new URL(href).pathname },
     // As observed in the investigation: "allowed" even while Firefox blocks.
-    navigator: { getAutoplayPolicy: () => 'allowed' },
+    navigator: activated
+      ? { getAutoplayPolicy: () => 'allowed', userActivation: { hasBeenActive: true } }
+      : { getAutoplayPolicy: () => 'allowed' },
     document,
     sessionStorage: { getItem: (k) => session.get(k) ?? null, setItem: (k, v) => session.set(k, String(v)), removeItem: (k) => session.delete(k) },
     browser: {
@@ -131,6 +142,7 @@ const loadPage = ({ href = W('v1'), marker, stored = {}, mode = 'blocked', pause
         },
       },
     },
+    window: { addEventListener: (type, fn) => { (winListeners[type] ||= []).push(fn); } },
     setTimeout: (fn, ms = 0) => { const id = nextId++; timers.push({ id, at: now + ms, fn }); return id; },
     clearTimeout: (id) => { timers = timers.filter((t) => t.id !== id); },
     setInterval: (fn, ms = 0) => { const id = nextId++; intervals.push({ id, at: now + ms, ms, fn }); return id; },
@@ -157,7 +169,9 @@ const loadPage = ({ href = W('v1'), marker, stored = {}, mode = 'blocked', pause
   };
   const runIntervals = () => { for (const iv of [...intervals]) iv.fn(); };
   const prompt = () => findById(body, core.PROMPT_ID);
-  return { ctx, video, storage, advance, runIntervals, prompt, session };
+  // User input as the window's capture listeners see it.
+  const input = (type) => { for (const fn of winListeners[type] || []) fn({ type }); };
+  return { ctx, video, storage, advance, runIntervals, prompt, input, session };
 };
 
 // A fresh-session reload of v1, watched long enough for the probe to run.
@@ -198,6 +212,25 @@ test('the probe starts the video (autoplay allowed): no note', async () => {
   assert.equal(p.prompt(), null);
   assert.equal(p.video.playCalls, 1);
   assert.equal(p.video.paused, false, 'the probe played it with sound, never muted');
+});
+
+test('the user touched the page: no probe, so a video they paused stays paused', async () => {
+  const q = loadPage({ mode: 'blocked', marker: JSON.stringify({ at: 1000, video: 'v1' }) });
+  await settle();
+  q.input('pointerdown'); // the user clicked the paused video, or paused it
+  q.advance(core.WATCH_MS + 2000);
+  await settle();
+  assert.equal(q.video.playCalls, 0, 'a video the user paused is not resumed');
+  assert.equal(q.prompt(), null, 'an activated page is not autoplay-blocked: no note');
+});
+
+test('the page reports user activation: no probe, no note', async () => {
+  const p = loadPage({ mode: 'blocked', marker: JSON.stringify({ at: 1000, video: 'v1' }), activated: true });
+  await settle();
+  p.advance(core.WATCH_MS + 2000);
+  await settle();
+  assert.equal(p.video.playCalls, 0, 'navigator.userActivation.hasBeenActive skips the probe');
+  assert.equal(p.prompt(), null);
 });
 
 test('play() rejects with another error: not an autoplay block, no note', async () => {
